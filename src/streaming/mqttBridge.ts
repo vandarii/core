@@ -192,7 +192,11 @@ interface BridgeState {
   ringingWanted: Record<'left' | 'right', boolean | null>
 }
 
-const state: BridgeState = {
+// Kept on globalThis: server bundles can load this module more than once, and
+// a settings update must shut down the client that instrumentation started.
+const bridgeGlobal = globalThis as typeof globalThis & { __sleepypodMqttBridge?: BridgeState }
+
+const state: BridgeState = bridgeGlobal.__sleepypodMqttBridge ??= {
   client: null,
   runState: 'stopped',
   lastError: null,

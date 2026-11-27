@@ -828,6 +828,23 @@ describe('mqttBridge — startMqttBridge connect flow', () => {
     await shutdownMqttBridge()
   })
 
+  it('shuts down the client a second copy of the module started', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const fake = await startBridgeWithFake()
+    fake.connected = true
+    fake.emit('connect')
+
+    // The settings router can run in another module instance than instrumentation.
+    vi.resetModules()
+    const other = await import('../mqttBridge')
+    expect(other.getBridgeStatus().connected).toBe(true)
+    await other.shutdownMqttBridge()
+
+    expect(fake.end).toHaveBeenCalled()
+    expect(bridgeState.client).toBeNull()
+    expect(bridgeState.runState).toBe('stopped')
+  })
+
   it('records reconnect/close/error transitions', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     const fake = await startBridgeWithFake()
