@@ -79,6 +79,10 @@ export const deviceSettings = sqliteTable('device_settings', {
   autopilotEnabled: integer('autopilot_enabled', { mode: 'boolean' })
     .notNull()
     .default(true),
+  // NATS subject prefix the sensor readers subscribe under (`<prefix>.sens.>`,
+  // `<prefix>.frz.>`). NULL = auto: read `raw` and `rawmem` with `raw` winning
+  // per subject. Set it to pin firmware that publishes under another prefix.
+  natsSubjectPrefix: text('nats_subject_prefix'),
   createdAt: integer('created_at', { mode: 'timestamp' })
     .notNull()
     .default(sql`(unixepoch())`),
@@ -143,6 +147,8 @@ export const stageModelLibrary = sqliteTable('stage_model_library', {
   model: text('model', { mode: 'json' }).notNull(),
   version: text('version').notNull(),
   uploadedAt: integer('uploaded_at', { mode: 'timestamp' }).notNull(),
+  // The modelset-v1 manifest uploaded with the model (src/lib/stage-model-set.ts); null for a bare model.
+  modelSet: text('model_set', { mode: 'json' }),
 }, table => [index('stage_model_library_side_idx').on(table.side)])
 
 export const stageClassifierChanges = sqliteTable('stage_classifier_changes', {

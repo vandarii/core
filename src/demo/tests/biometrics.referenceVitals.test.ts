@@ -57,7 +57,7 @@ describe('demo biometrics.getReferenceVitals', () => {
 })
 
 describe('demo reference samples and stages', () => {
-  it.each(['hrv_sdnn', 'breathing_rate'] as const)('returns chronological %s samples and keeps the newest when limited', async (metric) => {
+  it.each(['hrv_sdnn', 'breathing_rate', 'blood_oxygen'] as const)('returns chronological %s samples and keeps the newest when limited', async (metric) => {
     const night = demoNights('left')[0]
     const input = { side: 'left' as const, startDate: night.enteredBedAt, endDate: (night.leftBedAt ?? new Date()), metric }
     const all = await required(biometrics.getReferenceSamples)(input)
@@ -65,6 +65,15 @@ describe('demo reference samples and stages', () => {
     expect(all.map(r => r.timestamp.getTime())).toEqual(all.map(r => r.timestamp.getTime()).sort((a, b) => a - b))
     expect(await required(biometrics.getReferenceSamples)({ ...input, limit: 3 })).toEqual(all.slice(-3))
     await expect(async () => required(biometrics.getReferenceSamples)({ ...input, startDate: input.endDate, endDate: new Date(0) })).rejects.toThrow(/startDate/)
+  })
+  it('keeps demo blood oxygen inside the row', async () => {
+    const night = demoNights('left')[0]
+    const rows = await required(biometrics.getReferenceSamples)({ side: 'left', startDate: night.enteredBedAt, endDate: (night.leftBedAt ?? new Date()), metric: 'blood_oxygen' })
+    expect(rows.length).toBeGreaterThan(0)
+    for (const row of rows) {
+      expect(row.value).toBeGreaterThanOrEqual(90)
+      expect(row.value).toBeLessThanOrEqual(100)
+    }
   })
   it('returns overlapping Watch stage blocks for the chosen side and honors the limit', async () => {
     const night = demoNights('right')[0]
@@ -94,4 +103,16 @@ it.each(['hrv_sdnn', 'breathing_rate'] as const)('keeps %s samples stable across
   }
   expect(all.slice(1).some((r, i) => r.timestamp.getTime() - all[i].timestamp.getTime() === 300_000)).toBe(true)
   expect(await required(biometrics.getReferenceSamples)({ ...input, startDate: all[1].timestamp, endDate: all[1].timestamp })).toEqual([all[1]])
+})
+
+describe('demo biometrics.getMovementBuckets', () => {
+  it('counts fewer events at a higher eventScoreMin', async () => {
+    const night = demoNights('left')[0]
+    const input = { side: 'left' as const, startDate: new Date(night.vitals[0].t), endDate: new Date(night.vitals[night.vitals.length - 1].t), bucketSeconds: 900, limit: 2000 }
+    const total = (rows: Array<{ eventCount: number }>) => rows.reduce((sum, r) => sum + r.eventCount, 0)
+    const atDefault = total(await required(biometrics.getMovementBuckets)(input))
+    const atChart = total(await required(biometrics.getMovementBuckets)({ ...input, eventScoreMin: 400 }))
+    expect(atDefault).toBeGreaterThan(0)
+    expect(atChart).toBeLessThan(atDefault)
+  })
 })

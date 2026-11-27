@@ -83,7 +83,7 @@ claude mcp add --transport http sleepypod http://192.168.1.88:3000/api/mcp
 |---|---|---|
 | "What timezone / unit is it on?" | `get_settings` | `settings.getAll` |
 | "I'm away until Friday" / "Keep it on all night" / "Turn off when I get up" / "Rename my side" | `set_side_settings` | `settings.updateSide` |
-| "Switch to Celsius" / "Dim the LED at night" / "Prime daily at 2pm" / "Cap at 10 hours" | `set_device_settings` | `settings.updateDevice` |
+| "Switch to Celsius" / "Dim the LED at night" / "Prime daily at 2pm" / "Cap at 10 hours" / "Read sensors from the rawmem subjects" | `set_device_settings` | `settings.updateDevice` |
 
 ### Automations (Autopilot)
 
@@ -97,6 +97,7 @@ claude mcp add --transport http sleepypod http://192.168.1.88:3000/api/mcp
 | Intent | Tool | Procedures |
 |---|---|---|
 | "Something's wrong" / "Is the bed actually cooling?" / "Is everything OK?" | `diagnose_pod` | `health.system`, `hardware`, `thermal`, `waterLevel.getLatest`, `getAlerts`, `pumpAlerts.list`, `system.getDiskUsage`, `getVersion`, `internetStatus` |
+| "Why are my biometrics empty?" / "Is the pod getting sensor data?" / "Which NATS subjects is it reading?" | `get_sensor_source` | `system.getSensorSource` |
 | "Show me the logs" / "Why did the sleep detector crash?" | `get_logs` | `system.getLogs` |
 | "Clear the pump alert" / "Restart the piezo service" / "Free up space" / "Update the software" | `pod_maintenance` | `pumpAlerts.acknowledgeAndRestore`, `waterLevel.dismissAlert`, `health.restartService`, `system.freeStorage`, `databases.checkIntegrity`, `system.triggerUpdate` |
 
@@ -281,7 +282,10 @@ another save landed first: re-read with `get_sleep_stage_rules` and retry.
 returns pooled agreement with the Watch next to the rules' agreement plus per-night epochs,
 accuracy and kappa. Nights the model trained on are in-sample. `add_stage_model` stores a model
 in the library without selecting it; the router refuses unknown feature contracts and models
-that fail their own test vectors, and identical uploads return the existing id.
+that fail their own test vectors, and identical uploads return the existing id. It also takes
+the run's optional `modelSet` (modelset-v1, see
+[Model sets](../../docs/research/sleep-stage-calibration/README.md#model-sets)), which
+`get_stage_models` returns with each entry.
 `select_stage_model` makes a library entry the side's model (`active` decides whether it stages
 nights) and returns the previously selected entry so it can be restored;
 `set_stage_model_active` with `active: false` returns the side to the rules. Both change what

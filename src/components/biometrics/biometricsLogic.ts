@@ -31,6 +31,9 @@ export const METRICS: readonly MetricDef[] = [
   { key: 'br', label: 'Breathing', unit: 'br/min', domain: [10, 26], ticks: [12, 18, 24], color: 'var(--chart-vital-br)', digits: 1 },
 ]
 
+/** Watch-only: the pod has no oxygen sensor, so this row has no pod line and is drawn only when readings exist. */
+export const OXYGEN_ROW: Omit<MetricDef, 'key'> & { key: 'oxygen' } = { key: 'oxygen', label: 'Blood oxygen', unit: '%', domain: [80, 100], ticks: [80, 90, 100], color: 'var(--text-1)', digits: 0 }
+
 export interface VitalPoint { t: number, hr: number | null, hrv: number | null, br: number | null, provenanceKey?: string, hrvMetricId?: string | null }
 
 export interface Session {
@@ -106,6 +109,11 @@ export function splitSessions(points: VitalPoint[], gapMs = SESSION_GAP_MS): Ses
   return out
 }
 
+/** Readings the chart can draw: only sessions are on the axis, so anything between them has no place. */
+export function readingsInSessions<T extends { t: number }>(readings: T[], sessions: Array<{ start: number, end: number }>): T[] {
+  return readings.filter(r => sessions.some(s => r.t >= s.start && r.t <= s.end))
+}
+
 /**
  * Centred rolling mean over ±(window/2) minutes by timestamp, ignoring nulls.
  * A point whose own value is null stays null so gaps aren't painted over.
@@ -147,6 +155,36 @@ export function percentile(sorted: number[], p: number): number | null {
   const lo = Math.floor(idx)
   const hi = Math.ceil(idx)
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo)
+}
+
+/**
+ * Centred rolling p-quantile over ±(window/2) minutes by timestamp, ignoring
+ * nulls. A point whose own value is null stays null, as in `rollingMean`.
+ */
+export function rollingQuantile(points: VitalPoint[], key: MetricKey, p: number, windowMin: number): Array<number | null> {
+  const half = (windowMin / 2) * MINUTE
+  let lo = 0
+  let hi = 0
+  return points.map((point) => {
+    while (hi < points.length && points[hi].t <= point.t + half) hi++
+    while (points[lo].t < point.t - half) lo++
+    if (point[key] == null) return null
+    const vals = points.slice(lo, hi).map(q => q[key]).filter((v): v is number => v != null).sort((a, b) => a - b)
+    return percentile(vals, p)
+  })
+}
+
+/**
+ * Display-only breathing line. The pod's per-minute rate reads above Apple
+ * Watch respiratory rate and spikes upward in unstable minutes, so a mean
+ * follows the spikes; a 15-minute rolling 15th percentile follows the lower
+ * envelope instead. Parameters were picked against Watch respiratory rate on
+ * 23 reference nights. Stored per-minute values and stage features are unchanged.
+ */
+export const BREATHING_FLOOR = { quantile: 0.15, windowMin: 15 } as const
+
+export function breathingFloor(points: VitalPoint[]): Array<number | null> {
+  return rollingQuantile(points, 'br', BREATHING_FLOOR.quantile, BREATHING_FLOOR.windowMin)
 }
 
 function comparablePoints(points: VitalPoint[], key: MetricKey): boolean {

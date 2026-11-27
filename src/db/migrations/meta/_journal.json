@@ -267,6 +267,13 @@
       "when": 1793780196093,
       "tag": "0037_side_power_on_temperature",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1795806101372,
+      "tag": "0038_upstream_v3_9_0",
+      "breakpoints": true
     }
   ]
 }

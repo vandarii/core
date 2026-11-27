@@ -9,7 +9,9 @@ import { deviceSettings } from '@/src/db/schema'
 import { eq, and, gt, gte, lt, lte, desc, asc, avg, min, max, count, sql, getTableColumns, inArray } from 'drizzle-orm'
 import { sideSchema, idSchema, validateDateRange } from '@/src/server/validation-schemas'
 import { listRawFiles } from './raw'
-import { loadActiveStageModel, loadReference, loadStageView, loadStageInputs } from './sleepStages'
+import { loadActiveStageModel, loadActiveStageModelSet, loadReference, loadStageView, loadStageInputs } from './sleepStages'
+import { inputMismatch, inputMismatchSchema } from '@/src/lib/stage-model-set'
+import { nightVitalsIdentity } from '@/src/biometrics/profiles/vitals-identity'
 import { stageViewSchema, type StageView } from '@/src/biometrics/profiles/stage-view'
 import { classifyWithStageModel, type StageModel } from '@/src/lib/personal-stage-model'
 import type { SleepEpoch } from '@/src/lib/sleep-stages'
@@ -26,6 +28,8 @@ import {
   pickMinBucketNonStillEpochs,
 } from '@/src/lib/movement'
 import { recordLegacyReferenceImport } from '@/src/biometrics/references/legacy'
+import { REFERENCE_SAMPLE_METRICS, referenceAlgorithmSchema, referenceCapabilities, referenceDeviceSchema, referenceSampleMetricSchema } from '@/src/biometrics/references/contracts'
+import { WATCH_MOTION_MAX_SERIES_DAYS, watchMotionSeries } from '@/src/biometrics/references/watch-motion'
 import {
   compareNightsToWatch,
   deviationNightSchema,
@@ -89,14 +93,17 @@ function batchOverlaps(segments: StageSegment[]): string[] {
 }
 
 /** Plausible Apple Watch values per reference_samples metric, in breaths/min and ms. */
-export const REFERENCE_SAMPLE_RANGE = { breathing_rate: [4, 60], hrv_sdnn: [1, 500] } as const
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const WATCH_DEVIATION_DEFAULT_DAYS = 14
 const WATCH_DEVIATION_MAX_DAYS = 31
 
-/** Which algorithm staged a night: the profile's rules, or the side's active personal model. */
-const stagedBySchema = z.object({ engine: z.enum(['rules', 'model']), version: z.string().nullable() })
+/**
+ * Which algorithm staged a night: the profile's rules, or the side's active personal model. A model
+ * whose set expects other vitals than produced the night still stages it, flagged by `inputMismatch`.
+ */
+const stagedBySchema = z.object({ engine: z.enum(['rules', 'model']), version: z.string().nullable(),
+  inputMismatch: inputMismatchSchema.optional() })
 type StagedBy = z.infer<typeof stagedBySchema>
 
 /**
@@ -502,6 +509,8 @@ export const biometricsRouter = router({
           startDate: z.date().optional(),
           endDate: z.date().optional(),
           bucketSeconds: z.number().int().min(60).max(86400),
+          /** Score a minute must reach to count in eventCount; defaults to POSITION_CHANGE_SCORE_MIN. */
+          eventScoreMin: z.number().int().min(1).max(1000).optional(),
           limit: z.number().int().min(1).max(10000).default(2000),
         })
         .strict()
@@ -526,13 +535,14 @@ export const biometricsRouter = router({
         const bSec = Math.floor(input.bucketSeconds)
         const bucket = sql<number>`(${movement.timestamp} / ${sql.raw(String(bSec))}) * ${sql.raw(String(bSec))}`
         const minNonStill = pickMinBucketNonStillEpochs(bSec)
+        const eventScoreMin = input.eventScoreMin ?? POSITION_CHANGE_SCORE_MIN
         const nonStillEpochs = sql<number>`SUM(CASE WHEN ${movement.totalMovement} >= ${sql.raw(String(RESTLESS_SCORE_MIN))} THEN 1 ELSE 0 END)`
 
         const rows = await biometricsDb
           .select({
             bucketStart: bucket,
             totalMovement: sql<number>`SUM(${movement.totalMovement})`,
-            eventCount: sql<number>`COUNT(CASE WHEN ${movement.totalMovement} >= ${sql.raw(String(POSITION_CHANGE_SCORE_MIN))} THEN 1 END)`,
+            eventCount: sql<number>`COUNT(CASE WHEN ${movement.totalMovement} >= ${sql.raw(String(eventScoreMin))} THEN 1 END)`,
             sampleCount: count(),
           })
           .from(movement)
@@ -1265,10 +1275,14 @@ export const biometricsRouter = router({
     }),
 
   /**
-   * Import externally measured breathing rate (breaths/min) or HRV SDNN (ms)
-   * samples, one metric per call (Apple Watch via a Health export). Stored in
-   * `reference_samples`, never in `vitals`, under the same first-write-wins
-   * rule as importReferenceVitals (unique on side, metric, timestamp, source).
+   * Import externally measured samples, one metric per call (Apple Watch via a
+   * Health export or the iOS app). Stored in `reference_samples`, never in
+   * `vitals`, under the same first-write-wins rule as importReferenceVitals
+   * (unique on side, metric, timestamp, source). `endTimestamp` marks a reading
+   * that covers a window; `device` and `algorithm` say what produced it.
+   * Unknown fields and metrics are rejected, so clients read
+   * getReferenceCapabilities before sending anything beyond the first two
+   * metrics and the bare sample shape.
    */
   importReferenceSamples: publicProcedure
     .meta({ openapi: { method: 'POST', path: '/biometrics/reference-samples', protect: false, tags: ['Biometrics'] } })
@@ -1276,18 +1290,23 @@ export const biometricsRouter = router({
       z.object({
         side: sideSchema,
         source: z.enum(['apple_watch']),
-        metric: z.enum(['breathing_rate', 'hrv_sdnn']),
+        metric: referenceSampleMetricSchema,
         samples: z.array(
           z.object({
             // Unix seconds in 2001..2100, as importReferenceVitals.
             timestamp: z.number().int().min(1_000_000_000).max(4_102_444_800),
+            endTimestamp: z.number().int().min(1_000_000_000).max(4_102_444_800).optional(),
             value: z.number().finite(),
+            device: referenceDeviceSchema.optional(),
+            algorithm: referenceAlgorithmSchema.optional(),
           }).strict()
         ).min(1).max(2000),
       }).strict().superRefine((input, ctx) => {
-        const [lo, hi] = REFERENCE_SAMPLE_RANGE[input.metric]
+        const [lo, hi] = REFERENCE_SAMPLE_METRICS[input.metric].range
         const index = input.samples.findIndex(s => s.value < lo || s.value > hi)
         if (index >= 0) ctx.addIssue({ code: 'custom', path: ['samples', index, 'value'], message: `${input.metric} must be within ${lo}..${hi}` })
+        const window = input.samples.findIndex(s => s.endTimestamp !== undefined && (s.endTimestamp <= s.timestamp || s.endTimestamp - s.timestamp > 86400))
+        if (window >= 0) ctx.addIssue({ code: 'custom', path: ['samples', window, 'endTimestamp'], message: 'endTimestamp must be after timestamp and within 24 hours of it' })
       })
     )
     .output(z.object({ written: z.number() }))
@@ -1298,7 +1317,10 @@ export const biometricsRouter = router({
           source: input.source,
           metric: input.metric,
           timestamp: new Date(s.timestamp * 1000),
+          endTimestamp: s.endTimestamp === undefined ? null : new Date(s.endTimestamp * 1000),
           value: s.value,
+          device: s.device ?? null,
+          algorithm: s.algorithm ?? null,
         }))
         const inserted = biometricsDb.transaction((tx) => {
           const accepted = tx.insert(referenceSamples).values(rows).onConflictDoNothing().returning().all()
@@ -1325,20 +1347,54 @@ export const biometricsRouter = router({
   getReferenceSamples: publicProcedure
     .meta({ openapi: { method: 'GET', path: '/biometrics/reference-samples', protect: false, tags: ['Biometrics'] } })
     .input(z.object({ side: sideSchema, startDate: z.date(), endDate: z.date(),
-      metric: z.enum(['breathing_rate', 'hrv_sdnn']),
+      metric: referenceSampleMetricSchema,
       limit: z.number().int().min(1).max(20000).default(5000),
     }).strict())
-    .output(z.array(z.object({ timestamp: z.date(), value: z.number() })))
+    .output(z.array(z.object({ timestamp: z.date(), endTimestamp: z.date().nullable(), value: z.number(), device: z.string().nullable(), algorithm: z.string().nullable() })))
     .query(async ({ input }) => {
       if (!validateDateRange(input.startDate, input.endDate)) {
         throw new TRPCError({ code: 'BAD_REQUEST', message: 'startDate must be before or equal to endDate' })
       }
-      const rows = await biometricsDb.select({ timestamp: referenceSamples.timestamp, value: referenceSamples.value })
+      const rows = await biometricsDb.select({ timestamp: referenceSamples.timestamp, endTimestamp: referenceSamples.endTimestamp, value: referenceSamples.value,
+        device: referenceSamples.device, algorithm: referenceSamples.algorithm })
         .from(referenceSamples)
         .where(and(eq(referenceSamples.side, input.side), eq(referenceSamples.metric, input.metric),
           gte(referenceSamples.timestamp, input.startDate), lte(referenceSamples.timestamp, input.endDate)))
         .orderBy(desc(referenceSamples.timestamp)).limit(input.limit)
       return rows.reverse()
+    }),
+
+  /**
+   * What this pod accepts from a wearable. Absent on older software, where a
+   * client must keep to breathing_rate and hrv_sdnn with bare samples.
+   */
+  getReferenceCapabilities: publicProcedure
+    .meta({ openapi: { method: 'GET', path: '/biometrics/reference-capabilities', protect: false, tags: ['Biometrics'] } })
+    .input(z.object({}).strict())
+    .output(z.object({
+      sampleFields: z.array(z.string()),
+      metrics: z.array(z.object({ metric: referenceSampleMetricSchema, unit: z.string(), min: z.number(), max: z.number() })),
+    }))
+    .query(() => referenceCapabilities()),
+
+  /**
+   * Apple Watch wrist movement per minute for a side in [startDate, endDate]
+   * (at most 31 days), oldest first, from the watch-motion captures the iOS
+   * app posted. Minutes without Watch bins are absent: no data is not
+   * stillness. A comparison label only, never an input to staging or scoring.
+   */
+  getWatchMotionSeries: publicProcedure
+    .meta({ openapi: { method: 'GET', path: '/biometrics/watch-motion-series', protect: false, tags: ['Biometrics'] } })
+    .input(z.object({ side: sideSchema, startDate: z.date(), endDate: z.date() }).strict())
+    .output(z.array(z.object({ timestamp: z.date(), movingSamples: z.number(), maxJerk: z.number(), meanVariance: z.number(), samples: z.number() })))
+    .query(({ input }) => {
+      if (!validateDateRange(input.startDate, input.endDate)) {
+        throw new TRPCError({ code: 'BAD_REQUEST', message: 'startDate must be before or equal to endDate' })
+      }
+      if (input.endDate.getTime() - input.startDate.getTime() > WATCH_MOTION_MAX_SERIES_DAYS * DAY_MS) {
+        throw new TRPCError({ code: 'BAD_REQUEST', message: `Select at most ${WATCH_MOTION_MAX_SERIES_DAYS} days` })
+      }
+      return watchMotionSeries(biometricsDb, input.side, input.startDate, input.endDate)
     }),
 
   getReferenceVitals: publicProcedure
@@ -1812,8 +1868,15 @@ export const biometricsRouter = router({
         const classifier = stageView.classifier
 
         // Classify stages: the side's active personal model over the record window, else the rules.
-        const { epochs, stagedBy } = stageNight(vitalsData, movementData, calibrationQuality, classifier.ruleset,
+        const staged = stageNight(vitalsData, movementData, calibrationQuality, classifier.ruleset,
           loadActiveStageModel(input.side), { start: windowStart, end: windowEnd })
+        const { epochs } = staged
+        // Q6: a set's expected vitals never block staging; a night produced by others is only flagged.
+        const set = staged.stagedBy.engine === 'model' ? loadActiveStageModelSet(input.side) : null
+        const mismatch = set?.nodes.vitals
+          ? inputMismatch(set, nightVitalsIdentity(biometricsDb, input.side, windowStart, windowEnd))
+          : null
+        const stagedBy = mismatch ? { ...staged.stagedBy, inputMismatch: mismatch } : staged.stagedBy
 
         if (epochs.length === 0) {
           return {
